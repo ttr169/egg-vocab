@@ -392,6 +392,77 @@
     return out;
   }
 
+  // ─── 词形工具：判断「题干该给汉字还是给假名」 ───────────────
+  // term 里可能有多写法（じどうしゃ・くるま）与词缀标记（ぎりの～）
+  function stripTilde(x) { return String(x || "").replace(/[～~]/g, "").trim(); }
+  function splitVariants(x) {
+    return String(x || "").split(/[・／\/、]/).map(stripTilde).filter(Boolean);
+  }
+  function answerVariants(w) {
+    return splitVariants(w && w.term).map(v => v.replace(/\s/g, "")).filter(Boolean);
+  }
+  // 多写法词取例句里真正出现的那个作为本题答案
+  function answerFor(w) {
+    const vs = answerVariants(w);
+    if (vs.length <= 1) return vs[0] || "";
+    const ex = (w.examples && w.examples[0] && w.examples[0].en) || "";
+    return vs.find(v => ex.indexOf(v) >= 0 || ex.indexOf(hiraToKata(v)) >= 0) || vs[0];
+  }
+  function kanjiOf(w) {
+    const raw = (w && w.forms && (w.forms["漢字"] || w.forms["汉字"])) || (w && w.kanji) || "";
+    const ans = answerFor(w);
+    return splitVariants(raw).find(x => x !== ans && /[\u4e00-\u9fff]/.test(x)) || "";
+  }
+  function surfaceOf(w) { return kanjiOf(w) || answerFor(w) || (w ? w.term : ""); }
+  function hiraToKata(x) {
+    return String(x || "").replace(/[\u3041-\u3096]/g, c => String.fromCharCode(c.charCodeAt(0) + 0x60));
+  }
+  function normKana(x) {
+    return String(x || "").replace(/[\u30a1-\u30f6]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60));
+  }
+  function isBoundTop(ch) {
+    return ch === undefined || /[\s、。！？「」（）,.!?—–\-~〜]/.test(ch);
+  }
+  // 在句子里找一个「词首开始」的目标词（内部允许空格），避免命中长词中间
+  function findSpan(sent, target) {
+    if (!sent || !target) return null;
+    const pat = target.split("").map(ch => ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s*");
+    const re = new RegExp(pat, "g");
+    let m;
+    while ((m = re.exec(sent))) {
+      if (isBoundTop(sent[m.index - 1])) return { start: m.index, end: m.index + m[0].length };
+      if (m.index === re.lastIndex) re.lastIndex++;
+    }
+    return null;
+  }
+  // 挖空目标：优先用汉字（题干给汉字），找不到再用假名/片假名（挖空）
+  function clozeSpan(w) {
+    const sent = (w.examples && w.examples[0] && w.examples[0].en) || "";
+    if (!sent) return null;
+    const k = kanjiOf(w);
+    const ans = answerFor(w);
+    if (k) {
+      // 句子里已经有汉字：直接划线
+      const sk = findSpan(sent, k);
+      if (sk) return { start: sk.start, end: sk.end, surface: k, kind: "kanji" };
+      // 句子是假名写的：把这一处换成汉字，再让娃写读音
+      const sa = findSpan(sent, ans) || findSpan(sent, hiraToKata(ans));
+      if (sa) return { start: sa.start, end: sa.end, surface: k, kind: "kanji" };
+    }
+    for (const cand of [ans, hiraToKata(ans)]) {
+      const sp = findSpan(sent, cand);
+      if (sp) return { start: sp.start, end: sp.end, surface: ans, kind: "kana" };
+    }
+    return null;
+  }
+  // 释义里若含答案的假名，全部遮掉，防止题干直接给读音
+  function maskWord(text, w) {
+    let out = String(text || "");
+    for (const v of answerVariants(w)) out = maskAnswer(out, v + hiraToKata(v));
+    return out;
+  }
+  window.EGGY_QUIZ = { answerFor, answerVariants, kanjiOf, surfaceOf, clozeSpan, maskWord, findSpan };
+
   // ─────────── 课本顺序索引（SEED 的键顺序 = 课本出现顺序） ───────────
   const SEED_RANK = {};
   Object.keys(SEED).forEach((k, i) => { SEED_RANK[k] = i; });
@@ -919,7 +990,8 @@
       return `
         <div class="word-card" data-key="${esc(w.key)}">
           ${badge}
-          <div class="term">${esc(w.term)}</div>
+          <div class="term">${esc(surfaceOf(w))}</div>
+        ${kanjiOf(w) ? `<div class="kana" style="opacity:.6;font-size:12px;margin-top:2px">${esc(answerFor(w))}</div>` : ""}
           ${w.reading ? `<div class="cn" style="opacity:.65;font-size:11px">${esc(w.reading)}</div>` : ""}
           <div class="cn">${esc(glossOf(w))}</div>
           ${dueTag}
@@ -1201,14 +1273,18 @@
     const reps = w.fsrsReps || 0;
     // 新词：先用翻卡/听力建立第一印象，不出产出题
     if (reps === 0) return Math.random() < 0.55 ? "flashcard" : "listening";
-    const len = (w.term || "").replace(/[～~]/g, "").length;
-    const canSpell = len > 0 && len <= 9;
-    const hasCloze = !!(w.examples && w.examples[0] && w.examples[0].en);
-    // 复习阶段只出「提取型」题：例句挖空 / 听写 / 无提示拼写
+    const ans = answerFor(w);
+    const canSpell = ans.length > 0 && ans.length <= 12;
+    const canCloze = !!clozeSpan(w);
+    const hasKanji = !!kanjiOf(w);
+    // 复习阶段只出「提取型」题：造句挖空 / 听写 / 拼写
     const pool = [];
-    if (hasCloze) pool.push("cloze", "cloze");
-    if (canSpell) pool.push("dictation", "production");
-    if (!pool.length) pool.push(canSpell ? "kana" : "listening", "en2cn");
+    if (canCloze) pool.push("cloze", "cloze");
+    if (canSpell) pool.push("dictation");
+    // 有汉字的词，额外给「看汉字写读音」，这是这个阶段最该练的
+    if (canSpell && hasKanji) pool.push("production", "production");
+    else if (canSpell) pool.push("production");
+    if (!pool.length) pool.push(canSpell ? "kana" : "listening");
     return pool[Math.floor(Math.random() * pool.length)];
   }
   function modeLabel(m) {
@@ -1230,12 +1306,14 @@
 
   // 翻卡
   function mountFlashcard(body, w) {
+    const k = kanjiOf(w), kana = answerFor(w) || w.term;
     body.innerHTML = `
-      <div class="big">${esc(w.term)}</div>
+      <div class="big">${esc(k || kana)}</div>
+      ${k ? `<div class="sub" style="font-size:23px;letter-spacing:.04em">${esc(kana)}</div>` : ""}
       ${w.reading ? `<div class="sub" style="opacity:.7">${esc(w.reading)}</div>` : ""}
       <div class="sub">${esc(glossOf(w))}</div>
       <div class="speaker" id="spk">🔊</div>
-      <p class="muted" style="margin-top:16px">先在心里回忆释义，再自评</p>
+      <p class="muted" style="margin-top:16px">先在心里回忆读音和意思，再自评</p>
       <div class="ctl-grid">
         <button class="ctl again" id="ctlAgain">😰 不记得</button>
         <button class="ctl good" id="ctlGood">😊 记得</button>
@@ -1250,13 +1328,13 @@
   function mountChoice(body, w, dir) {
     const distract = pickDistractors(w, 12);
     const isEn2Cn = dir === "en2cn";
-    const stem = isEn2Cn ? w.term : maskAnswer(glossOf(w), w.term);
-    const correctVal = isEn2Cn ? maskAnswer(glossOf(w), w.term) : w.term;
+    const stem = isEn2Cn ? surfaceOf(w) : maskWord(glossOf(w), w);
+    const correctVal = isEn2Cn ? maskWord(glossOf(w), w) : surfaceOf(w);
     // 选项文本去重：干扰项若与正确答案或彼此文本相同则剔除
     const opts = [correctVal];
     for (const x of distract) {
       if (opts.length >= 4) break;
-      const t = isEn2Cn ? maskAnswer(glossOf(x), w.term) : x.term;
+      const t = isEn2Cn ? maskWord(glossOf(x), w) : surfaceOf(x);
       if (!opts.includes(t)) opts.push(t);
     }
     const options = shuffle(opts);
@@ -1284,14 +1362,23 @@
 
   // 听力
   function mountListening(body, w) {
-    const distract = pickDistractors(w, 3);
-    const options = shuffle([w, ...distract].map(x => x.term));
+    const distract = pickDistractors(w, 6);
+    const seen = new Set();
+    const options = [];
+    for (const x of [w, ...distract]) {
+      const label = surfaceOf(x);
+      if (!label || seen.has(label)) continue;
+      seen.add(label);
+      options.push({ key: x.key, label });
+      if (options.length === 4) break;
+    }
+    const shuffled = shuffle(options);
     body.innerHTML = `
       <div class="big" style="color:var(--ink-soft)">🔊 听音选择</div>
       <div class="sub">点击播放，选出你听到的单词</div>
       <button class="btn btn-egg" id="playBtn" style="margin-top:12px">▶ 播放发音</button>
       <div class="choices" id="choices">
-        ${options.map(o => `<button class="choice" data-val="${esc(o)}">${esc(o)}</button>`).join("")}
+        ${shuffled.map(o => `<button class="choice" data-key="${esc(o.key)}">${esc(o.label)}</button>`).join("")}
       </div>
     `;
     const play = () => speak(w.term);
@@ -1299,10 +1386,10 @@
     setTimeout(play, 200);
     $$(".choice", body).forEach(btn => {
       btn.addEventListener("click", () => {
-        const isRight = btn.dataset.val === w.term;
+        const isRight = btn.dataset.key === w.key;
         $$(".choice", body).forEach(b => {
           b.disabled = true;
-          if (b.dataset.val === w.term) b.classList.add("right");
+          if (b.dataset.key === w.key) b.classList.add("right");
           else if (b === btn) b.classList.add("wrong");
         });
         recordAnsweredQuestion();
@@ -1318,35 +1405,50 @@
 
   // 拼读音（日语特有考察）：上面显示汉字，下方点击五十音图按键拼出正确读音
   function mountKanaBuild(body, w, variant) {
-    // 「～」是助词/后缀标记，不参与拼写，只拼假名部分（如 ぎりの～ → 拼 ぎりの）
-    const answer = (w.term || "").replace(/[～~]/g, "");
-    const kanji = (w.forms && (w.forms["漢字"] || w.forms["汉字"])) || "";
-    const hasKanji = kanji && kanji !== answer;
+    // 「・」是多写法分隔，「～」是词缀标记，都不参与拼写
+    const variants = answerVariants(w);
+    const answer = answerFor(w);
+    const kanji = kanjiOf(w);
+    const hasKanji = !!kanji;
     let promptBig, promptSub;
     if (variant === "dictation") {
       // 纯听写：不给任何文字，只给一个可重播的喇叭
       promptBig = `<div class="big" id="dictPlay" style="cursor:pointer;font-size:46px">🔊</div>`;
       promptSub = "听写：拼出你听到的词";
     } else if (variant === "production") {
-      // 无提示拼写：只看释义，自己产出日语
-      promptBig = `<div class="big" style="font-size:21px;line-height:1.4">${esc(maskAnswer(glossOf(w), w.term))}</div>`;
-      promptSub = "拼出对应的日语（没有选项）";
+      if (hasKanji) {
+        // 题干只给汉字，答案写假名 —— 不泄露读音
+        promptBig = `<div class="big" style="letter-spacing:.06em">${esc(kanji)}</div>`;
+        promptSub = "写出这个汉字的读音（平假名）";
+      } else {
+        promptBig = `<div class="big" style="font-size:21px;line-height:1.4">${esc(maskWord(glossOf(w), w))}</div>`;
+        promptSub = "拼出对应的日语（没有选项）";
+      }
     } else if (variant === "cloze") {
-      // 例句挖空：在本课例句里挖掉目标词
       const ex = (w.examples && w.examples[0]) || null;
-      let sent = (ex && ex.en) ? ex.en : "";
-      const target = kanji || answer;
-      if (sent && target && sent.indexOf(target) >= 0) sent = sent.replace(target, "＿＿＿");
-      else if (sent && answer && sent.indexOf(answer) >= 0) sent = sent.replace(answer, "＿＿＿");
-      promptBig = `<div class="big" style="font-size:20px;line-height:1.8">${esc(sent || "（缺例句）")}</div>`;
-      promptSub = ex && ex.cn ? esc(ex.cn) + " · 填入挖空的词" : "填入挖空的词";
+      const span = clozeSpan(w);
+      const sent = (ex && ex.en) || "";
+      if (span && span.kind === "kanji") {
+        // 题干写汉字（原句是假名就替换成汉字），让娃填读音
+        const shown = esc(sent.slice(0, span.start)) +
+          `<u style="text-decoration-thickness:3px;text-underline-offset:5px">${esc(span.surface)}</u>` +
+          esc(sent.slice(span.end));
+        promptBig = `<div class="big" style="font-size:20px;line-height:1.9">${shown}</div>`;
+        promptSub = (ex.cn ? esc(ex.cn) + " · " : "") + "写出划线词的读音";
+      } else if (span) {
+        // 没有汉字可给，只能把词挖掉
+        const shown = sent.slice(0, span.start) + "＿＿＿" + sent.slice(span.end);
+        promptBig = `<div class="big" style="font-size:20px;line-height:1.9">${esc(shown)}</div>`;
+        promptSub = (ex.cn ? esc(ex.cn) + " · " : "") + "填入挖空的词（平假名）";
+      } else {
+        promptBig = `<div class="big" style="font-size:21px;line-height:1.4">${esc(maskWord(glossOf(w), w))}</div>`;
+        promptSub = "拼出对应的日语（没有选项）";
+      }
     } else {
       promptBig = hasKanji
         ? `<div class="big" style="letter-spacing:.06em">${esc(kanji)}</div>`
-        : `<div class="big" style="font-size:22px;line-height:1.4">${esc(maskAnswer(w.en || w.cn || "这个词", w.term))}</div>`;
-      promptSub = hasKanji
-        ? esc(maskAnswer(glossOf(w), w.term))
-        : "拼出这个词的日语读法";
+        : `<div class="big" style="font-size:22px;line-height:1.4">${esc(maskWord(glossOf(w), w))}</div>`;
+      promptSub = hasKanji ? "写出这个汉字的读音（平假名）" : "拼出这个词的日语读法";
     }
     const KANA_ORDER =
       "あいうえお" +
@@ -1356,7 +1458,7 @@
       "なにぬねの" +
       "はひふへほばびぶべぼぱぴぷぺぽ" +
       "まみむめも" +
-      "やゆよゃゅょ" +
+      "やゆよゃゅょぁぃぅぇぉゎ" +
       "らりるれろ" +
       "わをんっー";
     const need = Array.from(new Set(answer.split("")));
@@ -1400,13 +1502,15 @@
     };
     const check = () => {
       if (built.length < answer.length) return;
-      const ok = built.join("") === answer;
+      const got = normKana(built.join(""));
+      const ok = variants.some(v => normKana(v) === got);
       lock();
       // 逐字判分：拼对的假名标绿，拼错的假名标红，错在哪一目了然
-      slots.forEach((s, i) => s.classList.add(built[i] === answer[i] ? "right" : "wrong"));
+      slots.forEach((s, i) => s.classList.add(normKana(built[i]) === normKana(answer[i]) ? "right" : "wrong"));
+      const shown = (kanji ? esc(kanji) + "（" + esc(answer) + "）" : esc(answer));
       msg.innerHTML = ok
-        ? `<span class="ok">🎉 正确！${esc(w.term)}${w.reading ? ` <small>(${esc(w.reading)})</small>` : ""}</span>`
-        : `<span class="no">红色假名拼错了。正确读音：<b>${esc(w.term)}</b>${w.reading ? ` <small>(${esc(w.reading)})</small>` : ""}</span>`;
+        ? `<span class="ok">🎉 正确！${shown}${w.reading ? ` <small>(${esc(w.reading)})</small>` : ""}</span>`
+        : `<span class="no">红色假名拼错了。正确读音：<b>${shown}</b>${w.reading ? ` <small>(${esc(w.reading)})</small>` : ""}</span>`;
       if (prefs.autoTTS) speak(w.term);
       recordAnsweredQuestion();
       addNextBtn(body, w, ok, "kana");
@@ -1613,7 +1717,8 @@
     grid.innerHTML = due.map(w => `
       <div class="word-card" data-key="${esc(w.key)}">
         <span class="lv-badge">${w.level < 0 ? "新词" : "Lv." + (w.level + 1)}</span>
-        <div class="term">${esc(w.term)}</div>
+        <div class="term">${esc(surfaceOf(w))}</div>
+        ${kanjiOf(w) ? `<div class="kana" style="opacity:.6;font-size:12px;margin-top:2px">${esc(answerFor(w))}</div>` : ""}
         <div class="cn">${esc(glossOf(w))}</div>
         <span class="due-tag soon">${fmtDue(w.due)}</span>
       </div>`).join("") || `<div class="empty" style="grid-column:1/-1"><span class="egg">🥚</span>复习库是空的，太棒了！</div>`;
@@ -1635,7 +1740,8 @@
     grid.innerHTML = list.map(w => `
       <div class="word-card" data-key="${esc(w.key)}">
         <span class="lv-badge grad">🎓</span>
-        <div class="term">${esc(w.term)}</div>
+        <div class="term">${esc(surfaceOf(w))}</div>
+        ${kanjiOf(w) ? `<div class="kana" style="opacity:.6;font-size:12px;margin-top:2px">${esc(answerFor(w))}</div>` : ""}
         <div class="cn">${esc(glossOf(w))}</div>
         <span class="due-tag done">答对 ${w.correct} 次</span>
       </div>`).join("") || `<div class="empty" style="grid-column:1/-1"><span class="egg">🥚</span>还没有毕业的词，继续加油！</div>`;
@@ -1656,7 +1762,8 @@
     c.innerHTML = `
       <button class="modal-close" id="modalClose" aria-label="关闭">✕</button>
       <div class="handle" id="modalHandle"></div>
-      <h3>${esc(w.term)}</h3>
+      <h3>${esc(surfaceOf(w))}</h3>
+      ${kanjiOf(w) ? `<p class="muted" style="margin:-2px 0 4px;font-size:16px">${esc(answerFor(w))}</p>` : ""}
       ${w.reading ? `<p class="muted" style="margin:-4px 0 4px">${esc(w.reading)}</p>` : ""}
       <div class="meta">
         <span class="tag">${esc(w.pos || "单词")}</span>

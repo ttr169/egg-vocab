@@ -621,6 +621,85 @@
   let practiceMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
   let questionTimer = null;
 
+  // ─────────── 整场练习计时（30 秒无操作自动暂停） ───────────
+  const IDLE_PAUSE_MS = 30 * 1000;
+
+  function startSessionClock() {
+    if (!session) return;
+    stopSessionClock();
+    session.clock = {
+      activeMs: 0,
+      lastTick: Date.now(),
+      lastActivity: Date.now(),
+      idle: false
+    };
+    session.clockTimer = setInterval(tickSessionClock, 1000);
+    updateSessionClockUI();
+  }
+
+  function tickSessionClock() {
+    const c = session && session.clock;
+    if (!c) return;
+    const now = Date.now();
+    const hidden = document.visibilityState !== "visible";
+    const idle = now - c.lastActivity > IDLE_PAUSE_MS;
+    if (hidden || idle) {
+      if (!c.idle) {
+        // 刚进入空闲：把最后这段（最多 30 秒）退回去，避免边发呆边计时
+        c.activeMs = Math.max(0, c.activeMs - Math.min(c.activeMs, IDLE_PAUSE_MS));
+        c.idle = true;
+      }
+      c.lastTick = now;
+    } else {
+      c.idle = false;
+      // 单次最多累计 3 秒，避免系统休眠后一次性补算
+      c.activeMs += Math.max(0, Math.min(now - c.lastTick, 3000));
+      c.lastTick = now;
+    }
+    updateSessionClockUI();
+  }
+
+  function updateSessionClockUI() {
+    const el = document.getElementById("sessionClock");
+    if (!el) return;
+    const c = session && session.clock;
+    const sec = c ? Math.floor(c.activeMs / 1000) : 0;
+    const mm = Math.floor(sec / 60);
+    const ss = String(sec % 60).padStart(2, "0");
+    el.textContent = (c && c.idle ? "⏸ 已暂停 " : "⏱ ") + mm + ":" + ss;
+    el.style.opacity = c && c.idle ? ".55" : "1";
+  }
+
+  function stopSessionClock() {
+    if (session && session.clockTimer) clearInterval(session.clockTimer);
+    if (session) session.clockTimer = null;
+  }
+
+  // 结算本次练习时长，写入当天累计
+  function commitSessionClock() {
+    const c = session && session.clock;
+    if (!c) return 0;
+    tickSessionClock();
+    const sec = Math.max(0, Math.round(c.activeMs / 1000));
+    stopSessionClock();
+    session.clock = null;
+    session.lastDurationSec = sec;
+    if (sec > 0) {
+      const st = todayStats();
+      if (session.kind === "grammar") st.gram += sec;
+      else st.word += sec;
+      persist();
+    }
+    return sec;
+  }
+
+  // 鼠标/键盘/触摸都算「有操作」
+  ["mousemove", "mousedown", "pointerdown", "keydown", "wheel", "touchstart", "scroll"].forEach(ev => {
+    document.addEventListener(ev, () => {
+      if (session && session.clock) session.clock.lastActivity = Date.now();
+    }, { passive: true });
+  });
+
   function beginQuestionTiming() {
     questionTimer = {
       visibleSince: document.visibilityState === "visible" ? Date.now() : 0,
@@ -655,6 +734,7 @@
     if (session && !session.done) {
       if (!confirm("复习还没做完，确定要退出吗？\n（已答过的题进度保留，没答完的不计入本轮）")) return;
       questionTimer = null;
+      commitSessionClock();
       session = null;
     }
     currentTab = t;
@@ -930,6 +1010,7 @@
       return;
     }
     bumpStreak();
+    startSessionClock();
     render();
   }
 
@@ -946,7 +1027,8 @@
         <div class="dots">${session.queue.map((_, i) =>
           `<span class="dot ${i < session.idx ? "done" : ""} ${i === session.idx ? "active" : ""}"></span>`).join("")}
         </div>
-        <button class="quit-btn" id="quitBtn">✕ 退出</button>
+        <span id="sessionClock" style="font-variant-numeric:tabular-nums;font-size:13px;color:#6b7280;margin-right:10px">⏱ 0:00</span>
+        <button class="quit-btn" id="quitBtn">✕ 结束练习</button>
       </div>
       <div class="study-card" id="studyCard">
         <span class="tag">${modeLabel(mode)}</span>
@@ -956,7 +1038,8 @@
     `;
     beginQuestionTiming();
     $("#quitBtn").addEventListener("click", () => {
-      if (!confirm("复习还没做完，确定要退出吗？\n（已答过的题进度保留，没答完的不计入本轮）")) return;
+      if (!confirm("结束这次练习吗？\n（已答过的题进度会保留，本次用时也会记录）")) return;
+      commitSessionClock();
       questionTimer = null;
       session = null;
       setTab("review");
@@ -984,7 +1067,8 @@
         <div class="dots">${session.queue.map((_, i) =>
           `<span class="dot ${i < session.idx ? "done" : ""} ${i === session.idx ? "active" : ""}"></span>`).join("")}
         </div>
-        <button class="quit-btn" id="quitBtn">✕ 退出</button>
+        <span id="sessionClock" style="font-variant-numeric:tabular-nums;font-size:13px;color:#6b7280;margin-right:10px">⏱ 0:00</span>
+        <button class="quit-btn" id="quitBtn">✕ 结束练习</button>
       </div>
       <div class="study-card" id="studyCard">
         <span class="tag">${grammarLabel(mode)}</span>
@@ -993,7 +1077,8 @@
       </div>`;
     beginQuestionTiming();
     $("#quitBtn").addEventListener("click", () => {
-      if (!confirm("语法还没做完，确定退出？")) return;
+      if (!confirm("结束这次语法练习吗？\n（已答过的句型进度会保留，本次用时也会记录）")) return;
+      commitSessionClock();
       questionTimer = null;
       session = null;
       setTab("review");
@@ -1098,8 +1183,6 @@
       ? questionTimer.activeMs + (questionTimer.visibleSince ? Date.now() - questionTimer.visibleSince : 0)
       : 0;
     recordAnsweredQuestion();
-    const st = todayStats();
-    st.gram += Math.min(180, Math.round(rtMs / 1000));
     const rec = state.grammar[g.id];
     if (rec) {
       rec.totalReviews = (rec.totalReviews || 0) + 1;
@@ -1356,9 +1439,6 @@
       ? questionTimer.activeMs + (questionTimer.visibleSince ? Date.now() - questionTimer.visibleSince : 0)
       : 0;
     recordAnsweredQuestion();
-    const st = todayStats();
-    const spent = Math.min(180, Math.round(rtMs / 1000));
-    if (session.kind === "grammar") st.gram += spent; else st.word += spent;
     scheduleNext(w, correct, rtMs, false);
     session.results.push({ key: w.key, correct, mode });
     session.idx++;
@@ -1380,6 +1460,7 @@
 
   function finishSession() {
     questionTimer = null;
+    commitSessionClock();
     session.done = true;
     session.endTime = Date.now();
     const total = session.results.length;
@@ -1399,7 +1480,7 @@
     const total = session.results.length;
     const correct = session.results.filter(r => r.correct).length;
     const pct = total ? Math.round(correct / total * 100) : 0;
-    const practiceTime = formatPracticeTime(session.practiceSeconds || 0);
+    const practiceTime = formatPracticeTime(session.lastDurationSec || session.practiceSeconds || 0);
     root.innerHTML = `
       <div class="card complete">
         <div class="egg">🥚</div>

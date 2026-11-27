@@ -114,10 +114,59 @@
   let state = load(STORE_KEY, newState);
   let prefs = Object.assign(defaultPrefs(), load(PREFS_KEY, () => ({})));
 
+  // 早期把外来词存成了平假名（わいん / ばす），这些词现在是片假名键。
+  // 旧设备的进度要自动搬到新键上，不能当成新词重学。
+  const KEY_ALIASES = {
+    "かふぇらて": "カフェラテ",
+    "わいん": "ワイン",
+    "たんす": "タンス",
+    "すりっぱ": "スリッパ",
+    "ばす": "バス",
+    "こんびに": "コンビニ",
+    "れすとらん": "レストラン",
+    "がそりんすたんど": "ガソリンスタンド",
+    "まんしょん": "マンション"
+  };
+  function aliasKey(k) { return KEY_ALIASES[k] || k; }
+  function migrateAliasedKeys() {
+    let changed = false;
+    Object.keys(KEY_ALIASES).forEach(oldKey => {
+      const old = state.words[oldKey];
+      if (!old) return;
+      const newKey = KEY_ALIASES[oldKey];
+      const cur = state.words[newKey];
+      let merged;
+      if (cur) {
+        // 两边都有：以最后一次真实作答为准，次数累加
+        const base = wordTime(old, "reviewedAt") > wordTime(cur, "reviewedAt") ? old : cur;
+        merged = Object.assign({}, cur, old, base);
+        merged.correct = (Number(old.correct) || 0) + (Number(cur.correct) || 0);
+        merged.totalReviews = (Number(old.totalReviews) || 0) + (Number(cur.totalReviews) || 0);
+        merged.lapses = (Number(old.lapses) || 0) + (Number(cur.lapses) || 0);
+      } else {
+        merged = Object.assign({}, old);
+      }
+      merged.term = newKey;
+      merged.key = newKey;
+      state.words[newKey] = merged;
+      delete state.words[oldKey];
+      if (Array.isArray(state.order)) {
+        const i = state.order.indexOf(oldKey);
+        if (i >= 0) state.order.splice(i, 1);
+        if (!state.order.includes(newKey)) state.order.push(newKey);
+      }
+      changed = true;
+    });
+    // 迁移后立刻落盘，避免旧键被下一次同步又推回云端
+    if (changed) persist();
+    return changed;
+  }
+
   function normalizeState() {
     if (!state || typeof state !== "object") state = newState();
     if (!state.words || typeof state.words !== "object") state.words = {};
     if (!Array.isArray(state.order)) state.order = Object.keys(state.words);
+    migrateAliasedKeys();
     if (!Array.isArray(state.history)) state.history = [];
     if (!state.practice || typeof state.practice !== "object" || Array.isArray(state.practice)) state.practice = {};
     if (!state.streak || typeof state.streak !== "object") state.streak = { current: 0, best: 0, lastDay: null };
@@ -419,6 +468,13 @@
   }
   function normKana(x) {
     return String(x || "").replace(/[\u30a1-\u30f6]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60));
+  }
+  // 答案用哪种假名写：纯片假名 / 纯平假名 / 混合
+  function kanaScriptOf(x) {
+    const t = String(x || "");
+    if (!/[\u30a1-\u30f6]/.test(t)) return "平假名";
+    if (!/[\u3041-\u3096]/.test(t)) return "片假名";
+    return "假名";
   }
   function isBoundTop(ch) {
     return ch === undefined || /[\s、。！？「」（）,.!?—–\-~〜]/.test(ch);
@@ -1419,7 +1475,7 @@
       if (hasKanji) {
         // 题干只给汉字，答案写假名 —— 不泄露读音
         promptBig = `<div class="big" style="letter-spacing:.06em">${esc(kanji)}</div>`;
-        promptSub = "写出这个汉字的读音（平假名）";
+        promptSub = "写出这个汉字的读音（" + kanaScriptOf(answer) + "）";
       } else {
         promptBig = `<div class="big" style="font-size:21px;line-height:1.4">${esc(maskWord(glossOf(w), w))}</div>`;
         promptSub = "拼出对应的日语（没有选项）";
@@ -1439,7 +1495,7 @@
         // 没有汉字可给，只能把词挖掉
         const shown = sent.slice(0, span.start) + "＿＿＿" + sent.slice(span.end);
         promptBig = `<div class="big" style="font-size:20px;line-height:1.9">${esc(shown)}</div>`;
-        promptSub = (ex.cn ? esc(ex.cn) + " · " : "") + "填入挖空的词（平假名）";
+        promptSub = (ex.cn ? esc(ex.cn) + " · " : "") + "填入挖空的词（" + kanaScriptOf(answer) + "）";
       } else {
         promptBig = `<div class="big" style="font-size:21px;line-height:1.4">${esc(maskWord(glossOf(w), w))}</div>`;
         promptSub = "拼出对应的日语（没有选项）";
@@ -1448,7 +1504,7 @@
       promptBig = hasKanji
         ? `<div class="big" style="letter-spacing:.06em">${esc(kanji)}</div>`
         : `<div class="big" style="font-size:22px;line-height:1.4">${esc(maskWord(glossOf(w), w))}</div>`;
-      promptSub = hasKanji ? "写出这个汉字的读音（平假名）" : "拼出这个词的日语读法";
+      promptSub = hasKanji ? "写出这个汉字的读音（" + kanaScriptOf(answer) + "）" : "拼出这个词的日语读法";
     }
     const KANA_ORDER =
       "あいうえお" +
@@ -1462,13 +1518,19 @@
       "らりるれろ" +
       "わをんっー";
     const need = Array.from(new Set(answer.split("")));
+    // 片假名外来词（カフェラテ）：键盘也给片假名，不要混一堆平假名干扰键
+    const KATA_ORDER =
+      "アイウエオ" + "カキクケコガギグゲゴ" + "サシスセソザジズゼゾ" + "タチツテトダヂヅデド" +
+      "ナニヌネノ" + "ハヒフヘホバビブベボパピプペポ" + "マミムメモ" +
+      "ヤユヨャュョァィゥェォ" + "ラリルレロ" + "ワヲンッー";
+    const isKata = /[\u30a1-\u30f6]/.test(answer);
+    const pureKata = isKata && !/[\u3041-\u3096]/.test(answer);
     // 干扰键：从五十音图里随机补足，让键盘保持在 14~20 个键（孩子友好）
-    const extraPool = KANA_ORDER.split("").filter(c => !need.includes(c));
+    const extraPool = (pureKata ? KATA_ORDER : KANA_ORDER).split("").filter(c => !need.includes(c));
     const extras = shuffle(extraPool).slice(0, Math.max(8, 16 - need.length));
-    // 若读音里含片假名（如 アメリカじん），追加片假名键 + 片假名干扰键
+    // 含片假名但混平假名（如 アメリカじん）：补几个片假名干扰键
     const kataNeed = need.filter(c => !KANA_ORDER.includes(c));
-    const kataPool = "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン".split("").filter(c => !need.includes(c));
-    const kataExtras = kataNeed.length ? shuffle(kataPool).slice(0, 6) : [];
+    const kataExtras = (!pureKata && kataNeed.length) ? shuffle(KATA_ORDER.split("").filter(c => !need.includes(c))).slice(0, 6) : [];
     const ordOf = c => { const i = KANA_ORDER.indexOf(c); return i < 0 ? 1000 + c.charCodeAt(0) : i; };
     const keys = [...need, ...extras, ...kataExtras].sort((a, b) => ordOf(a) - ordOf(b));
 
@@ -2220,7 +2282,12 @@
     });
   }
   function mergeRemoteIntoState(remoteState) {
-    const remoteWords = remoteState.words || {};
+    const remoteWords = {};
+    Object.entries(remoteState.words || {}).forEach(([k, v]) => {
+      if (!v || typeof v !== "object") return;
+      const nk = aliasKey(k);
+      remoteWords[nk] = Object.assign({}, v, { term: nk, key: nk });
+    });
     let added = 0, updated = 0;
     Object.keys(remoteWords).forEach(k => {
       const rw = remoteWords[k];
